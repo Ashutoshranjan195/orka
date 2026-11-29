@@ -2,6 +2,7 @@ package server
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -515,7 +516,28 @@ func (s *Store) reviewAction(q *Queries, user, project string, p Object, action 
 	return request
 }
 
-func (s *Store) pull(q *Queries, user, project string, cursor, policyRevision int64, supported bool) Object {
+type resetPageCursor struct {
+	revision int64
+	id       string
+}
+
+func parseResetPageCursor(value string) (resetPageCursor, bool) {
+	parts := strings.SplitN(value, ":", 2)
+	if len(parts) != 2 || !validUUID(parts[1]) {
+		return resetPageCursor{}, false
+	}
+	revision, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || revision < 0 || revision > 9007199254740991 {
+		return resetPageCursor{}, false
+	}
+	return resetPageCursor{revision: revision, id: parts[1]}, true
+}
+
+func (c resetPageCursor) String() string {
+	return strconv.FormatInt(c.revision, 10) + ":" + c.id
+}
+
+func (s *Store) pull(q *Queries, user, project string, cursor, policyRevision int64, resetCursor *resetPageCursor, supported bool) Object {
 	q.Exec("select id from orka.projects where id=$1 for share", project)
 	p := s.projectAccess(q, project, user)
 	if !q.Require(!flag(p["governed"]) || supported, 409, "Update Orka to use this project's resource permissions") {
@@ -525,16 +547,46 @@ func (s *Store) pull(q *Queries, user, project string, cursor, policyRevision in
 	if !q.Require(cursor <= maximum, 400, "Cursor is ahead of project") {
 		return nil
 	}
-	reset := flag(p["governed"]) && policyRevision != number(p["policyRevision"])
+	reset := flag(p["governed"]) && (policyRevision != number(p["policyRevision"]) || resetCursor != nil)
 	scanned := []Object{}
+	resetHasMore := false
+	nextResetCursor := ""
 	if reset {
-		for _, row := range q.Rows("select payload from orka.resources where project_id=$1 order by revision", project) {
+		query := "select id,revision,payload from orka.resources where project_id=$1"
+		args := []any{project}
+		if resetCursor != nil {
+			query += " and (revision,id)>($2::bigint,$3::uuid)"
+			args = append(args, resetCursor.revision, resetCursor.id)
+		}
+		query += " order by revision,id limit 201"
+		rows := q.Rows(query, args...)
+		resetHasMore = len(rows) > 200
+		if resetHasMore {
+			rows = rows[:200]
+		}
+		ids := []string{}
+		for _, row := range rows {
+			ids = append(ids, text(row["id"]))
+		}
+		conflicts := map[string][]any{}
+		if len(ids) > 0 {
+			for _, row := range q.Rows("select resource_id,payload from orka.conflicts where project_id=$1 and not resolved and resource_id=any($2::uuid[]) order by id", project, ids) {
+				id := text(row["resource_id"])
+				conflicts[id] = append(conflicts[id], row["payload"])
+			}
+		}
+		for _, row := range rows {
 			r := object(row["payload"])
-			cs := []any{}
-			for _, c := range q.Rows("select payload from orka.conflicts where project_id=$1 and resource_id=$2 and not resolved", project, r["resourceId"]) {
-				cs = append(cs, c["payload"])
+			id := text(r["resourceId"])
+			cs := conflicts[id]
+			if cs == nil {
+				cs = []any{}
 			}
 			scanned = append(scanned, Object{"revision": r["revision"], "resource": r, "conflicts": cs, "activity": nil})
+		}
+		if resetHasMore {
+			last := rows[len(rows)-1]
+			nextResetCursor = resetPageCursor{revision: number(last["revision"]), id: text(last["id"])}.String()
 		}
 	} else {
 		for _, row := range q.Rows("select payload from orka.events where project_id=$1 and revision>$2 order by revision limit 200", project, cursor) {
@@ -543,6 +595,17 @@ func (s *Store) pull(q *Queries, user, project string, cursor, policyRevision in
 	}
 	events, presence := []any{}, []any{}
 	for _, event := range scanned {
+		if reset {
+			// Reset resources are already the current server snapshot. Avoid the
+			// normal feed's per-event session and duplicate access lookups.
+			r := object(event["resource"])
+			access := s.access(q, user, project, r)
+			if accessRanks[text(access["mode"])] < 1 {
+				continue
+			}
+			events = append(events, merge(event, Object{"resource": merge(r, Object{"access": access})}))
+			continue
+		}
 		// Feed replay must use current complete session files. Mutation receipts
 		// intentionally keep their original ACK manifests for local bindings.
 		visible := s.visibleEvent(q, user, project, s.currentSessionEvent(q, project, event))
@@ -566,7 +629,11 @@ func (s *Store) pull(q *Queries, user, project string, cursor, policyRevision in
 	if flag(p["governed"]) {
 		requests = s.requestRows(q, user, project)
 	}
-	return Object{"events": events, "cursor": next, "hasMore": next < maximum, "presence": presence, "reset": reset, "governed": p["governed"], "policyRevision": p["policyRevision"], "requests": requests}
+	result := Object{"events": events, "cursor": next, "hasMore": resetHasMore || (!reset && next < maximum), "presence": presence, "reset": reset, "governed": p["governed"], "policyRevision": p["policyRevision"], "requests": requests}
+	if resetHasMore {
+		result["resetCursor"] = nextResetCursor
+	}
+	return result
 }
 
 // currentSessionEvent materializes a sync feed event without reviving old

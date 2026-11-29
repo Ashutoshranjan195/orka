@@ -472,8 +472,16 @@ func (a *API) handle(w http.ResponseWriter, r *http.Request) (any, bool, error) 
 		if _, exists := r.URL.Query()["policyRevision"]; !exists {
 			policy = -1
 		}
+		var resetCursor *resetPageCursor
+		if value := r.URL.Query().Get("resetCursor"); value != "" {
+			parsed, ok := parseResetPageCursor(value)
+			if !ok {
+				return nil, false, bad("Invalid request")
+			}
+			resetCursor = &parsed
+		}
 		result, _, err := tx(func(q *Queries) any {
-			return s.pull(q, user, project, cursor, policy, r.URL.Query().Get("governance") == "1")
+			return s.pull(q, user, project, cursor, policy, resetCursor, r.URL.Query().Get("governance") == "1")
 		})
 		if err == nil {
 			_, err = s.read(r.Context(), func(q *Queries) any {
