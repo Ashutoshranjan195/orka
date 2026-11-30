@@ -1239,13 +1239,18 @@ await test("governed reset pull paginates resources and batches conflicts", asyn
       projectId,
     ]);
 
-    const pull = async (policyRevision: number, resetCursor?: string) => {
+    const pull = async (
+      policyRevision: number,
+      resetCursor?: string,
+      paginate = true,
+    ) => {
       const query = new URLSearchParams({
         projectId,
         cursor: "0",
         governance: "1",
         policyRevision: String(policyRevision),
       });
+      if (paginate) query.set("resetPage", "1");
       if (resetCursor) query.set("resetCursor", resetCursor);
       const response = await fetch(`${origin}/v2/sync/pull?${query}`, {
         headers: {
@@ -1266,8 +1271,15 @@ await test("governed reset pull paginates resources and batches conflicts", asyn
       };
     };
 
-    const invalid = await pull(0, "not-a-cursor");
+    const invalid = await pull(0, "not-a-cursor", false);
     assert.equal(invalid.status, 400);
+
+    const legacy = await pull(0, undefined, false);
+    assert.equal(legacy.status, 200);
+    assert.equal(legacy.value.reset, true);
+    assert.equal(legacy.value.events.length, 250);
+    assert.equal(legacy.value.hasMore, false);
+    assert.equal(legacy.value.resetCursor, undefined);
 
     const first = await pull(0);
     assert.equal(first.status, 200);

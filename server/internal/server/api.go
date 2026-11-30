@@ -480,8 +480,9 @@ func (a *API) handle(w http.ResponseWriter, r *http.Request) (any, bool, error) 
 			}
 			resetCursor = &parsed
 		}
+		resetPage := r.URL.Query().Get("resetPage") == "1"
 		result, _, err := tx(func(q *Queries) any {
-			return s.pull(q, user, project, cursor, policy, resetCursor, r.URL.Query().Get("governance") == "1")
+			return s.pull(q, user, project, cursor, policy, resetCursor, resetPage, r.URL.Query().Get("governance") == "1")
 		})
 		if err == nil {
 			_, err = s.read(r.Context(), func(q *Queries) any {

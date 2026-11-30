@@ -537,7 +537,7 @@ func (c resetPageCursor) String() string {
 	return strconv.FormatInt(c.revision, 10) + ":" + c.id
 }
 
-func (s *Store) pull(q *Queries, user, project string, cursor, policyRevision int64, resetCursor *resetPageCursor, supported bool) Object {
+func (s *Store) pull(q *Queries, user, project string, cursor, policyRevision int64, resetCursor *resetPageCursor, resetPage, supported bool) Object {
 	q.Exec("select id from orka.projects where id=$1 for share", project)
 	p := s.projectAccess(q, project, user)
 	if !q.Require(!flag(p["governed"]) || supported, 409, "Update Orka to use this project's resource permissions") {
@@ -548,6 +548,7 @@ func (s *Store) pull(q *Queries, user, project string, cursor, policyRevision in
 		return nil
 	}
 	reset := flag(p["governed"]) && (policyRevision != number(p["policyRevision"]) || resetCursor != nil)
+	paginateReset := resetPage || resetCursor != nil
 	scanned := []Object{}
 	resetHasMore := false
 	nextResetCursor := ""
@@ -558,11 +559,16 @@ func (s *Store) pull(q *Queries, user, project string, cursor, policyRevision in
 			query += " and (revision,id)>($2::bigint,$3::uuid)"
 			args = append(args, resetCursor.revision, resetCursor.id)
 		}
-		query += " order by revision,id limit 201"
+		query += " order by revision,id"
+		if paginateReset {
+			query += " limit 201"
+		}
 		rows := q.Rows(query, args...)
-		resetHasMore = len(rows) > 200
-		if resetHasMore {
-			rows = rows[:200]
+		if paginateReset {
+			resetHasMore = len(rows) > 200
+			if resetHasMore {
+				rows = rows[:200]
+			}
 		}
 		ids := []string{}
 		for _, row := range rows {

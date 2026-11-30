@@ -95,8 +95,11 @@ func TestGovernedResetPullPaginatesResources(t *testing.T) {
 
 	api := NewAPI(store, AuthSettings{}, "")
 	api.Authenticate = func(context.Context, string) (string, error) { return user, nil }
-	request := func(policyRevision int64, resetCursor string) *httptest.ResponseRecorder {
+	request := func(policyRevision int64, resetCursor string, paginate bool) *httptest.ResponseRecorder {
 		path := "/v2/sync/pull?projectId=" + project + "&cursor=0&governance=1&policyRevision=" + strconv.FormatInt(policyRevision, 10)
+		if paginate {
+			path += "&resetPage=1"
+		}
 		if resetCursor != "" {
 			path += "&resetCursor=" + resetCursor
 		}
@@ -106,8 +109,8 @@ func TestGovernedResetPullPaginatesResources(t *testing.T) {
 		api.ServeHTTP(res, req)
 		return res
 	}
-	pull := func(policyRevision int64, resetCursor string) Object {
-		res := request(policyRevision, resetCursor)
+	pull := func(policyRevision int64, resetCursor string, paginate bool) Object {
+		res := request(policyRevision, resetCursor, paginate)
 		if res.Code != http.StatusOK {
 			t.Fatalf("GET /v2/sync/pull failed: %d %s", res.Code, res.Body.String())
 		}
@@ -118,11 +121,16 @@ func TestGovernedResetPullPaginatesResources(t *testing.T) {
 		return object(body)
 	}
 
-	if invalid := request(0, "not-a-cursor"); invalid.Code != http.StatusBadRequest {
+	if invalid := request(0, "not-a-cursor", true); invalid.Code != http.StatusBadRequest {
 		t.Fatalf("invalid resetCursor returned %d; expected 400", invalid.Code)
 	}
 
-	first := pull(0, "")
+	legacy := pull(0, "", false)
+	if len(array(legacy["events"])) != 250 || legacy["hasMore"] != false || legacy["resetCursor"] != nil {
+		t.Fatalf("legacy reset should return full snapshot: events=%d hasMore=%v resetCursor=%v", len(array(legacy["events"])), legacy["hasMore"], legacy["resetCursor"])
+	}
+
+	first := pull(0, "", true)
 	firstEvents := array(first["events"])
 	if len(firstEvents) != 200 {
 		t.Fatalf("first reset page returned %d resources; expected 200", len(firstEvents))
@@ -135,7 +143,7 @@ func TestGovernedResetPullPaginatesResources(t *testing.T) {
 		t.Fatalf("invalid reset cursor %q", resetCursor)
 	}
 
-	second := pull(1, resetCursor)
+	second := pull(1, resetCursor, true)
 	secondEvents := array(second["events"])
 	if len(secondEvents) != 50 {
 		t.Fatalf("final reset page returned %d resources; expected 50", len(secondEvents))

@@ -1702,7 +1702,7 @@ async fn pull(owner: &str, db: &mut rusqlite::Connection, project: &str, name: &
             .cloned()
             .unwrap_or_default();
         let mut path = format!(
-            "/v2/sync/pull?projectId={project}&cursor={cursor}&governance=1&policyRevision={}",
+            "/v2/sync/pull?projectId={project}&cursor={cursor}&governance=1&resetPage=1&policyRevision={}",
             db::get(db, &format!("policyRevision:{project}"))?
                 .as_i64()
                 .unwrap_or(-1)
