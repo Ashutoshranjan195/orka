@@ -3,6 +3,7 @@ import { defineConfig } from "eslint/config";
 import globals from "globals";
 import tseslint from "typescript-eslint";
 import reactHooks from "eslint-plugin-react-hooks";
+import orka from "./scripts/lint-rules.js";
 
 const dialogOwners = [
   "apps/mac/src/components/modal.tsx",
@@ -40,6 +41,46 @@ const bridgeDynamicImports = [
     message: bridgeMessage,
   })),
 ];
+
+const component = (...names) =>
+  names.map((name) => `apps/mac/src/components/${name}`);
+const errorClassifiers = component(
+  "project-invite.ts",
+  "skill-status.ts",
+  "sync-issues.ts",
+  "sync-panel-model.ts",
+  "toast-copy.ts",
+);
+const unclassifiedErrors = component(
+  "governance-dialog.tsx",
+  "onboarding/recovery-step.tsx",
+  "onboarding/use-onboarding.ts",
+  "reviews-page.tsx",
+  "settings/settings-danger.tsx",
+  "settings/settings-members.tsx",
+  "settings/settings-modal.tsx",
+  "settings/settings-permissions.tsx",
+  "sign-in-form.tsx",
+  "skill-review-overlay.tsx",
+  "use-repositories.ts",
+);
+const webLinkOwners = component(
+  "desktop-updates.tsx",
+  "onboarding-auth-layout.tsx",
+  "resource-content.tsx",
+);
+const overlayOwners = component(
+  "desktop-updates.tsx",
+  "global-skill-import.tsx",
+  "index-access.tsx",
+  "index-menus.tsx",
+  "item-menu.tsx",
+  "permission-select.tsx",
+  "project-navigation.tsx",
+  "repository-filter.tsx",
+  "resource-actions.tsx",
+  "sync-menu.tsx",
+);
 
 export default defineConfig(
   {
@@ -107,6 +148,33 @@ export default defineConfig(
     files: bridgeOwners,
     ignores: dialogOwners,
     rules: { "no-restricted-imports": ["error", { paths: [dialogImport] }] },
+  },
+  {
+    files: ["apps/mac/src/**/*.{ts,tsx}"],
+    ignores: ["apps/mac/src/**/*.test.{ts,tsx}"],
+    plugins: { orka },
+    rules: {
+      "orka/no-error-text-match": "error",
+      "orka/no-direct-web-link": "error",
+      "orka/no-new-overlay-primitive": "error",
+      "orka/no-color-literal": "error",
+    },
+  },
+  {
+    files: [...errorClassifiers, ...unclassifiedErrors],
+    rules: { "orka/no-error-text-match": "off" },
+  },
+  {
+    files: webLinkOwners,
+    rules: { "orka/no-direct-web-link": "off" },
+  },
+  {
+    files: overlayOwners,
+    rules: { "orka/no-new-overlay-primitive": "off" },
+  },
+  {
+    files: ["apps/mac/src/components/pierre-diffs-compat.ts"],
+    rules: { "orka/no-color-literal": "off" },
   },
   {
     files: ["tests/ui/**/*.ts", "tests/e2e/**/*.ts"],
