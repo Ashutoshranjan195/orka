@@ -1,3 +1,5 @@
+import path from "node:path";
+
 const textMatchers = new Set([
   "includes",
   "startsWith",
@@ -274,11 +276,176 @@ const noColorLiteral = {
   },
 };
 
+const rendererEntryFiles = ["app.tsx", "main.tsx", "onboarding-preview.ts"];
+const rendererEntryModules = new Set(
+  rendererEntryFiles.map((file) => path.posix.parse(file).name),
+);
+
+function rendererPath(file) {
+  const root = "/apps/mac/src/";
+  const filename = file.split(path.sep).join("/");
+  const start = filename.lastIndexOf(root);
+  return start === -1 ? undefined : filename.slice(start + root.length);
+}
+
+function area(file) {
+  const [folder, feature, ...rest] = file.split("/");
+  if (folder === "components") {
+    if (!feature || ["app", "root", "hooks", "lib"].includes(feature))
+      return undefined;
+    if (rest.length || !path.posix.extname(feature)) return feature;
+    return undefined;
+  }
+  if (feature)
+    return folder === "hooks" || folder === "lib" ? folder : undefined;
+  return "root";
+}
+
+const allowlist = {
+  type: "object",
+  additionalProperties: { type: "array", items: { type: "string" } },
+};
+
+const featureBoundaries = {
+  meta: {
+    type: "problem",
+    schema: [allowlist, allowlist, allowlist],
+    messages: {
+      boundary:
+        "{{from}} may not import from {{to}}. Move the shared piece down into ui, platform or lib, or add the dependency to featureDependencies in eslint.config.js with a reason.",
+      unconfigured:
+        "{{file}} must live in a renderer folder listed in featureDependencies in eslint.config.js.",
+    },
+  },
+  create(context) {
+    const file = rendererPath(context.filename);
+    if (!file) return {};
+    const [dependencies = {}, exceptions = {}, typeExceptions = {}] =
+      context.options;
+    const from = rendererEntryFiles.includes(file) ? "app" : area(file);
+    if (!from || !Object.hasOwn(dependencies, from)) {
+      return {
+        Program(node) {
+          context.report({ node, messageId: "unconfigured", data: { file } });
+        },
+      };
+    }
+    const allowed = dependencies[from];
+    const check = (node, source) => {
+      const specifier =
+        source?.type === "TemplateLiteral" && source.expressions.length === 0
+          ? source.quasis[0].value.cooked
+          : source?.value;
+      if (typeof specifier !== "string" || !specifier.startsWith(".")) return;
+      const target = rendererPath(
+        path.resolve(
+          path.dirname(context.filename),
+          specifier.split(/[?#]/, 1)[0],
+        ),
+      );
+      if (!target || exceptions[file]?.includes(target)) return;
+      const typeOnly =
+        node.type === "TSImportType" ||
+        node.importKind === "type" ||
+        node.exportKind === "type";
+      if (typeOnly && typeExceptions[file]?.includes(target)) return;
+      const modulePath = path.posix.parse(target);
+      const to =
+        !modulePath.dir && rendererEntryModules.has(modulePath.name)
+          ? "app"
+          : area(target);
+      if (to === from || allowed.includes(to)) return;
+      context.report({
+        node,
+        messageId: "boundary",
+        data: { from, to: to ?? target },
+      });
+    };
+    return {
+      ImportDeclaration: (node) => check(node, node.source),
+      ExportNamedDeclaration: (node) => check(node, node.source),
+      ExportAllDeclaration: (node) => check(node, node.source),
+      ImportExpression: (node) => check(node, node.source),
+      TSImportType: (node) => check(node, node.source),
+    };
+  },
+};
+
+const baselineGaps = {
+  globals: {
+    structuredClone: "a typed copy, such as spreading each nested object",
+  },
+  statics: {
+    "Object.hasOwn": "Object.prototype.hasOwnProperty.call",
+    "Object.groupBy": "a loop into a Map or object",
+    "Map.groupBy": "a loop into a Map",
+    "Promise.withResolvers": "new Promise",
+    "Array.fromAsync": "a for await loop",
+  },
+  methods: {
+    at: "list[list.length - 1], or .pop() on a list made for the purpose",
+    findLast: "a reverse loop",
+    findLastIndex: "a reverse loop",
+    toSorted: "[...list].sort()",
+    toReversed: "[...list].reverse()",
+    toSpliced: "a copy and splice",
+  },
+};
+
+const webkitBaseline = {
+  meta: {
+    type: "problem",
+    schema: [],
+    messages: {
+      missing:
+        "{{name}} is missing from the WebKit in macOS 12.0, the minimum in tauri.conf.json, and fails there at runtime. Use {{instead}} instead.",
+    },
+  },
+  create(context) {
+    const report = (node, name, instead) =>
+      context.report({ node, messageId: "missing", data: { name, instead } });
+    return {
+      CallExpression(node) {
+        const callee = node.callee;
+        if (
+          callee.type === "Identifier" &&
+          Object.prototype.hasOwnProperty.call(
+            baselineGaps.globals,
+            callee.name,
+          )
+        )
+          report(node, callee.name, baselineGaps.globals[callee.name]);
+        if (
+          callee.type === "MemberExpression" &&
+          !callee.computed &&
+          Object.prototype.hasOwnProperty.call(
+            baselineGaps.methods,
+            callee.property.name,
+          )
+        )
+          report(
+            node,
+            `.${callee.property.name}()`,
+            baselineGaps.methods[callee.property.name],
+          );
+      },
+      MemberExpression(node) {
+        if (node.computed || node.object.type !== "Identifier") return;
+        const name = `${node.object.name}.${node.property.name}`;
+        if (Object.prototype.hasOwnProperty.call(baselineGaps.statics, name))
+          report(node, name, baselineGaps.statics[name]);
+      },
+    };
+  },
+};
+
 export default {
   rules: {
     "no-error-text-match": noErrorTextMatch,
     "no-direct-web-link": noDirectWebLink,
     "no-new-overlay-primitive": noNewOverlayPrimitive,
     "no-color-literal": noColorLiteral,
+    "feature-boundaries": featureBoundaries,
+    "webkit-baseline": webkitBaseline,
   },
 };

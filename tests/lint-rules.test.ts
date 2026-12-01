@@ -17,9 +17,13 @@ const eslint = new ESLint({
   ],
 });
 
-async function rules(code: string, file = "zz-lint-sample.tsx") {
+async function rules(code: string, file = "ui/zz-lint-sample.tsx") {
+  return rendererRules(code, `components/${file}`);
+}
+
+async function rendererRules(code: string, file: string) {
   const [result] = await eslint.lintText(code, {
-    filePath: `apps/mac/src/components/${file}`,
+    filePath: `apps/mac/src/${file}`,
   });
   assert.equal(result.fatalErrorCount, 0, JSON.stringify(result.messages));
   return result.messages
@@ -50,7 +54,7 @@ await test("error wording is classified, not matched on screen", async () => {
   assert.deepEqual(
     await rules(
       "export const a = (error: string) => /symlink/i.test(error);",
-      "sync-issues.ts",
+      "sync/sync-issues.ts",
     ),
     [],
   );
@@ -105,7 +109,7 @@ await test("menus, popovers and selects come from existing components", async ()
   assert.deepEqual(
     await rules(
       'import * as P from "@radix-ui/react-popover";\nexport default P;',
-      "sync-menu.tsx",
+      "sync/sync-menu.tsx",
     ),
     [],
   );
@@ -130,6 +134,172 @@ await test("colors come from design-system tokens", async () => {
     'export const A = () => <a href={"#feed"}>Feed</a>;',
     'export const A = () => <path fill="url(#face)" />;',
     'export const A = () => <div style={{ filter: "url(#fade)" }} />;',
+  ])
+    assert.deepEqual(await rules(code), [], code);
+});
+
+await test("folders import only what their boundary allows", async () => {
+  const boundary = ["orka/feature-boundaries"];
+  assert.deepEqual(
+    await rules(
+      'import { a } from "../skills/skill-state.js";\nexport default a;',
+      "ui/zz-lint-sample.tsx",
+    ),
+    boundary,
+  );
+  assert.deepEqual(
+    await rules(
+      'export { a } from "../library/index-pages.js";',
+      "connectors/zz-lint-sample.tsx",
+    ),
+    boundary,
+  );
+  assert.deepEqual(
+    await rules(
+      'export const a = () => import("../sharing/share-dialog.js");',
+      "platform/zz-lint-sample.ts",
+    ),
+    boundary,
+  );
+  for (const [code, file] of [
+    [
+      'import { a } from "../platform/desktop-usage.js";\nexport default a;',
+      "ui/zz-lint-sample.tsx",
+    ],
+    [
+      'import { a } from "./button.js";\nexport default a;',
+      "ui/zz-lint-sample.tsx",
+    ],
+    [
+      'import { a } from "../projects/project-sources.js";\nexport default a;',
+      "account/zz-lint-sample.tsx",
+    ],
+    [
+      'import { a } from "../../types.js";\nexport default a;',
+      "connectors/zz-lint-sample.tsx",
+    ],
+    ['import { a } from "react";\nexport default a;', "ui/zz-lint-sample.tsx"],
+  ])
+    assert.deepEqual(await rules(code, file), [], code);
+});
+
+await test("only the loading region may import the Settings draft helper", async () => {
+  const draftHelper =
+    'export * from "../settings/settings-permission-model.js";';
+  assert.deepEqual(await rules(draftHelper, "ui/loading-region.tsx"), []);
+  assert.deepEqual(await rules(draftHelper, "ui/button.tsx"), [
+    "orka/feature-boundaries",
+  ]);
+  assert.deepEqual(
+    await rules(
+      'export * from "../settings/settings-modal.js";',
+      "ui/loading-region.tsx",
+    ),
+    ["orka/feature-boundaries"],
+  );
+});
+
+await test("component files must live in configured folders", async () => {
+  for (const file of [
+    "zz-lint-sample.tsx",
+    "notifications/zz-lint-sample.tsx",
+    "app/zz-lint-sample.tsx",
+  ]) {
+    assert.deepEqual(await rules("export {};", file), [
+      "orka/feature-boundaries",
+    ]);
+  }
+  assert.deepEqual(
+    await rendererRules(
+      'export * from "./components/notifications/zz-lint-sample.js";',
+      "app.tsx",
+    ),
+    ["orka/feature-boundaries"],
+  );
+});
+
+await test("entry points compose features without exposing an upward dependency", async () => {
+  const feature =
+    'export * from "./components/connectors/plugin-authorization.js";';
+  assert.deepEqual(await rendererRules(feature, "app.tsx"), []);
+  assert.deepEqual(await rendererRules(feature, "app.ts"), [
+    "orka/feature-boundaries",
+  ]);
+  assert.deepEqual(await rendererRules(feature, "zz-lint-sample.ts"), [
+    "orka/feature-boundaries",
+  ]);
+  assert.deepEqual(
+    await rules(
+      'export { App } from "../../app.js";',
+      "connectors/zz-lint-sample.ts",
+    ),
+    ["orka/feature-boundaries"],
+  );
+  assert.deepEqual(
+    await rules(
+      'export { default as source } from "../../app.tsx?raw";',
+      "connectors/zz-lint-sample.ts",
+    ),
+    ["orka/feature-boundaries"],
+  );
+});
+
+await test("static template and type-query imports obey the boundary", async () => {
+  assert.deepEqual(
+    await rules(
+      "export const load = () => import(`../skills/skill-state.js`);",
+    ),
+    ["orka/feature-boundaries"],
+  );
+  assert.deepEqual(
+    await rules(
+      'export type Skill = typeof import("../skills/skill-state.js");',
+    ),
+    ["orka/feature-boundaries"],
+  );
+  assert.deepEqual(
+    await rules(
+      "export const load = () => import(`../platform/product-command.js`);",
+    ),
+    [],
+  );
+});
+
+await test("snapshot types can reference the onboarding model without importing runtime code", async () => {
+  assert.deepEqual(
+    await rendererRules(
+      'export type Info = import("./components/onboarding/model.js").OnboardingInfo;',
+      "types.ts",
+    ),
+    [],
+  );
+  assert.deepEqual(
+    await rendererRules(
+      'export { rankedProjects } from "./components/onboarding/model.js";',
+      "types.ts",
+    ),
+    ["orka/feature-boundaries"],
+  );
+});
+
+await test("renderer code runs on the macOS 12.0 WebKit", async () => {
+  for (const code of [
+    "export const a = (o: object, k: string) => Object.hasOwn(o, k);",
+    "export const a = (l: string[]) => l.at(-1);",
+    'export const a = (p: string) => p.split("/").at(-1);',
+    "export const a = <T,>(v: T) => structuredClone(v);",
+    "export const a = (l: number[]) => l.findLast((n) => n > 1);",
+    "export const a = (l: number[]) => l.toSorted();",
+    "export const a = () => Promise.withResolvers();",
+  ])
+    assert.deepEqual(await rules(code), ["orka/webkit-baseline"], code);
+  for (const code of [
+    "export const a = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);",
+    "export const a = (l: string[]) => l[l.length - 1];",
+    'export const a = (p: string) => p.split("/").pop();',
+    'export const a = () => typeof structuredClone === "function";',
+    "export const a = (o: object) => Object.keys(o);",
+    "export const a = (l: number[]) => [...l].sort();",
   ])
     assert.deepEqual(await rules(code), [], code);
 });
