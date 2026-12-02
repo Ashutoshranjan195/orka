@@ -40,6 +40,23 @@ const projectPicker = (page: Page) =>
   page.getByRole("combobox", { name: "Select project" });
 
 const states: Record<string, State> = {
+  "startup: browser needs desktop": {
+    kind: "error",
+    open: async (page) => {
+      await page.goto("/");
+      const surface = page.getByRole("main");
+      await expect(surface.getByRole("alert")).toContainText(
+        "On macOS, run npm run dev:profile",
+      );
+      await expect(
+        surface.getByRole("button", { name: "Try again" }),
+      ).toHaveCount(0);
+      await expect(
+        surface.getByRole("link", { name: "Open the onboarding preview" }),
+      ).toHaveAttribute("href", "/onboarding-preview.html");
+      return surface;
+    },
+  },
   "memories: empty": {
     kind: "empty",
     open: (page) => collection(page, "Memories", { empty: true }),
