@@ -6,7 +6,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -44,6 +46,9 @@ func readJSON(w http.ResponseWriter, r *http.Request) (any, error) {
 	return decode(data)
 }
 func writeError(w http.ResponseWriter, err error) {
+	writeRequestError(w, nil, err)
+}
+func writeRequestError(w http.ResponseWriter, r *http.Request, err error) {
 	status, message, code := 500, "Service unavailable", ""
 	var failure *HTTPError
 	if errors.As(err, &failure) {
@@ -59,7 +64,11 @@ func writeError(w http.ResponseWriter, err error) {
 	}
 	_, _ = w.Write(jsonBytes(body))
 	if status == 500 {
-		log.Print("request_failed")
+		if r != nil {
+			log.Printf("request_failed method=%s path=%s err=%v", r.Method, r.URL.Path, err)
+		} else {
+			log.Printf("request_failed err=%v", err)
+		}
 	}
 }
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -69,21 +78,22 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 	defer func() {
-		if recover() != nil {
-			writeError(w, errors.New("unexpected request failure"))
+		if p := recover(); p != nil {
+			log.Printf("request_panic method=%s path=%s panic=%v\n%s", r.Method, r.URL.Path, p, debug.Stack())
+			writeRequestError(w, r, errors.New("unexpected request failure"))
 		}
 	}()
 	if path, ok := strings.CutPrefix(r.URL.Path, dashboardBridgePrefix); ok && (path == "" || strings.HasPrefix(path, "/")) {
 		bridge := a.Settings.dashboardRequest(r, path)
 		if bridge == nil {
-			writeError(w, &HTTPError{Status: 404, Message: "Not found"})
+			writeRequestError(w, r, &HTTPError{Status: 404, Message: "Not found"})
 			return
 		}
 		r = bridge
 	}
 	result, handled, err := a.handle(w, r)
 	if err != nil {
-		writeError(w, err)
+		writeRequestError(w, r, err)
 		return
 	}
 	if !handled {
@@ -488,14 +498,28 @@ func (a *API) handle(w http.ResponseWriter, r *http.Request) (any, bool, error) 
 		if _, exists := r.URL.Query()["policyRevision"]; !exists {
 			policy = -1
 		}
+		var resetCursor *resetPageCursor
+		if value := r.URL.Query().Get("resetCursor"); value != "" {
+			parsed, ok := parseResetPageCursor(value)
+			if !ok {
+				return nil, false, bad("Invalid request")
+			}
+			resetCursor = &parsed
+		}
+		resetPage := r.URL.Query().Get("resetPage") == "1"
 		result, _, err := tx(func(q *Queries) any {
-			return s.pull(q, user, project, cursor, policy, r.URL.Query().Get("governance") == "1")
+			return s.pull(q, user, project, cursor, policy, resetCursor, resetPage, r.URL.Query().Get("governance") == "1")
 		})
 		if err == nil {
-			_, err = s.read(r.Context(), func(q *Queries) any {
-				q.Exec("update orka.projects set last_sync_at=now() where id=$1", project)
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			_, updateErr := s.transaction(ctx, func(q *Queries) any {
+				q.Exec("update orka.projects set last_sync_at=greatest(last_sync_at, now()) where id=$1", project)
 				return nil
 			})
+			cancel()
+			if updateErr != nil {
+				log.Print("project_last_sync_update_failed")
+			}
 		}
 		return result, false, err
 	case path == "/v2/presence" && method == http.MethodPost:
@@ -543,20 +567,38 @@ func (a *API) handle(w http.ResponseWriter, r *http.Request) (any, bool, error) 
 			})
 		}
 		if method == http.MethodGet {
-			var content []byte
-			_, err := s.transaction(r.Context(), func(q *Queries) any {
-				q.Exec("select id from orka.projects where id=$1 for share", project)
-				s.member(q, user, project)
-				if !q.Require(q.One("select 1 from orka.blobs where project_id=$1 and hash=$2", project, hash) != nil, 404, "Blob not found") || !q.Require(s.blobReadable(q, user, project, hash), 404, "Blob not found") {
+			const blobNotFound = "Blob not found"
+			checkAccess := func() error {
+				_, err := s.transaction(r.Context(), func(q *Queries) any {
+					q.Exec("select id from orka.projects where id=$1 for share", project)
+					s.member(q, user, project)
+					if q.Require(q.One("select 1 from orka.blobs where project_id=$1 and hash=$2", project, hash) != nil, http.StatusNotFound, blobNotFound) {
+						q.Require(s.blobReadable(q, user, project, hash), http.StatusNotFound, blobNotFound)
+					}
 					return nil
+				})
+				return err
+			}
+			if err := checkAccess(); err != nil {
+				return nil, false, err
+			}
+			content, err := s.Blobs.Read(project, hash)
+			if errors.Is(err, os.ErrNotExist) {
+				// Cleanup or an access change may have raced the disk read.
+				checkErr := checkAccess()
+				var failure *HTTPError
+				if errors.As(checkErr, &failure) && failure.Status == http.StatusForbidden {
+					return nil, false, &HTTPError{Status: http.StatusNotFound, Message: blobNotFound}
 				}
-				content = s.readBlob(q, project, hash)
-				return nil
-			})
+				if checkErr != nil {
+					return nil, false, checkErr
+				}
+			}
 			if err != nil {
 				return nil, false, err
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
 			_, err = w.Write(content)
 			return nil, true, err
 		}
