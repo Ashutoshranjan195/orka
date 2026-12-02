@@ -6,7 +6,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -44,6 +46,9 @@ func readJSON(w http.ResponseWriter, r *http.Request) (any, error) {
 	return decode(data)
 }
 func writeError(w http.ResponseWriter, err error) {
+	writeRequestError(w, nil, err)
+}
+func writeRequestError(w http.ResponseWriter, r *http.Request, err error) {
 	status, message, code := 500, "Service unavailable", ""
 	var failure *HTTPError
 	if errors.As(err, &failure) {
@@ -59,7 +64,11 @@ func writeError(w http.ResponseWriter, err error) {
 	}
 	_, _ = w.Write(jsonBytes(body))
 	if status == 500 {
-		log.Print("request_failed")
+		if r != nil {
+			log.Printf("request_failed method=%s path=%s err=%v", r.Method, r.URL.Path, err)
+		} else {
+			log.Printf("request_failed err=%v", err)
+		}
 	}
 }
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -69,21 +78,22 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 	defer func() {
-		if recover() != nil {
-			writeError(w, errors.New("unexpected request failure"))
+		if p := recover(); p != nil {
+			log.Printf("request_panic method=%s path=%s panic=%v\n%s", r.Method, r.URL.Path, p, debug.Stack())
+			writeRequestError(w, r, errors.New("unexpected request failure"))
 		}
 	}()
 	if path, ok := strings.CutPrefix(r.URL.Path, dashboardBridgePrefix); ok && (path == "" || strings.HasPrefix(path, "/")) {
 		bridge := a.Settings.dashboardRequest(r, path)
 		if bridge == nil {
-			writeError(w, &HTTPError{Status: 404, Message: "Not found"})
+			writeRequestError(w, r, &HTTPError{Status: 404, Message: "Not found"})
 			return
 		}
 		r = bridge
 	}
 	result, handled, err := a.handle(w, r)
 	if err != nil {
-		writeError(w, err)
+		writeRequestError(w, r, err)
 		return
 	}
 	if !handled {
@@ -277,7 +287,11 @@ func (a *API) handle(w http.ResponseWriter, r *http.Request) (any, bool, error) 
 		return tx(func(q *Queries) any { return s.putProfile(q, user, input) })
 	case path == "/v2/projects/capabilities" && method == http.MethodGet:
 		return read(func(q *Queries) any {
-			return Object{"lifecycle": 1, "softDelete": 1, "projectTombstones": 1, "projectRestoreWindowDays": projectRestoreWindowDays(q), "governance": 1, "sources": 1, "sourcesRemoval": 1, "rename": 1, "rolePolicies": 1, "policyOperations": 1, "deviceHardware": 1, "selectedSharing": 1, "resourceDeletion": 1, "sessionLatestOnly": 1, "sessionUploadReconcile": 1}
+			capabilities := Object{"lifecycle": 1, "softDelete": 1, "projectTombstones": 1, "projectRestoreWindowDays": projectRestoreWindowDays(q), "governance": 1, "sources": 1, "sourcesRemoval": 1, "sourceRemoteKey": 1, "rename": 1, "rolePolicies": 1, "policyOperations": 1, "deviceHardware": 1, "selectedSharing": 1, "resourceDeletion": 1, "sessionLatestOnly": 1, "sessionUploadReconcile": 1, "memoryDecisionPush": 1, "memoryHold": 1}
+			if a.Repositories.Settings.Enabled {
+				capabilities["sourceRepositoryRecovery"] = 1
+			}
+			return capabilities
 		})
 	case path == "/v2/projects/sources/remove" && method == http.MethodPost:
 		input, err := contract("removeProjectSource")
@@ -310,6 +324,10 @@ func (a *API) handle(w http.ResponseWriter, r *http.Request) (any, bool, error) 
 		var input Object
 		if action == "set-remote" {
 			input, err = parseObject(raw, map[string]Field{"action": enumField("set-remote"), "projectId": uuidField(), "remoteKey": contractField("digest")})
+		} else if action == "set-source-remote" {
+			input, err = parseObject(raw, map[string]Field{"action": enumField("set-source-remote"), "projectId": uuidField(), "sourceId": uuidField(), "remoteKey": contractField("digest")})
+		} else if action == "reset-source-remote" {
+			input, err = parseObject(raw, map[string]Field{"action": enumField("reset-source-remote"), "projectId": uuidField(), "sourceId": uuidField()})
 		} else {
 			input, err = contract("projectLifecycleAction")
 		}
@@ -429,7 +447,14 @@ func (a *API) handle(w http.ResponseWriter, r *http.Request) (any, bool, error) 
 		if err != nil {
 			return nil, false, err
 		}
-		return tx(func(q *Queries) any { return s.change(q, user, input, ChangeOptions{}) })
+		query := r.URL.Query()
+		receipt, err := s.transaction(r.Context(), func(q *Queries) any {
+			return s.change(q, user, input, ChangeOptions{memoryEdit: memoryEditFromQuery(query)})
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		return compatibleMemoryReceipt(object(receipt), query.Get("memoryDecision")), false, nil
 	case path == "/v2/sessions/resolve" && method == http.MethodPost:
 		input, err := contract("resolution")
 		if err != nil {
@@ -453,7 +478,8 @@ func (a *API) handle(w http.ResponseWriter, r *http.Request) (any, bool, error) 
 		if err != nil {
 			return nil, false, err
 		}
-		result, err := s.shareSelected(r.Context(), user, input)
+		query := r.URL.Query()
+		result, err := s.shareSelected(r.Context(), user, input, query.Get("memoryDecision"), memoryEditFromQuery(query))
 		return result, false, err
 	case path == "/v2/sync/pull" && method == http.MethodGet:
 		project := r.URL.Query().Get("projectId")
@@ -485,10 +511,15 @@ func (a *API) handle(w http.ResponseWriter, r *http.Request) (any, bool, error) 
 			return s.pull(q, user, project, cursor, policy, resetCursor, resetPage, r.URL.Query().Get("governance") == "1")
 		})
 		if err == nil {
-			_, err = s.read(r.Context(), func(q *Queries) any {
-				q.Exec("update orka.projects set last_sync_at=now() where id=$1", project)
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			_, updateErr := s.transaction(ctx, func(q *Queries) any {
+				q.Exec("update orka.projects set last_sync_at=greatest(last_sync_at, now()) where id=$1", project)
 				return nil
 			})
+			cancel()
+			if updateErr != nil {
+				log.Print("project_last_sync_update_failed")
+			}
 		}
 		return result, false, err
 	case path == "/v2/presence" && method == http.MethodPost:
@@ -536,20 +567,38 @@ func (a *API) handle(w http.ResponseWriter, r *http.Request) (any, bool, error) 
 			})
 		}
 		if method == http.MethodGet {
-			var content []byte
-			_, err := s.transaction(r.Context(), func(q *Queries) any {
-				q.Exec("select id from orka.projects where id=$1 for share", project)
-				s.member(q, user, project)
-				if !q.Require(q.One("select 1 from orka.blobs where project_id=$1 and hash=$2", project, hash) != nil, 404, "Blob not found") || !q.Require(s.blobReadable(q, user, project, hash), 404, "Blob not found") {
+			const blobNotFound = "Blob not found"
+			checkAccess := func() error {
+				_, err := s.transaction(r.Context(), func(q *Queries) any {
+					q.Exec("select id from orka.projects where id=$1 for share", project)
+					s.member(q, user, project)
+					if q.Require(q.One("select 1 from orka.blobs where project_id=$1 and hash=$2", project, hash) != nil, http.StatusNotFound, blobNotFound) {
+						q.Require(s.blobReadable(q, user, project, hash), http.StatusNotFound, blobNotFound)
+					}
 					return nil
+				})
+				return err
+			}
+			if err := checkAccess(); err != nil {
+				return nil, false, err
+			}
+			content, err := s.Blobs.Read(project, hash)
+			if errors.Is(err, os.ErrNotExist) {
+				// Cleanup or an access change may have raced the disk read.
+				checkErr := checkAccess()
+				var failure *HTTPError
+				if errors.As(checkErr, &failure) && failure.Status == http.StatusForbidden {
+					return nil, false, &HTTPError{Status: http.StatusNotFound, Message: blobNotFound}
 				}
-				content = s.readBlob(q, project, hash)
-				return nil
-			})
+				if checkErr != nil {
+					return nil, false, checkErr
+				}
+			}
 			if err != nil {
 				return nil, false, err
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
 			_, err = w.Write(content)
 			return nil, true, err
 		}
@@ -722,23 +771,36 @@ func (s *Store) joinProject(q *Queries, user, token string, supported bool, veri
 	q.Exec("update orka.projects set policy_revision=policy_revision+1 where id=$1 and governed", project)
 	return Object{"id": project}
 }
-func (s *Store) shareSelected(ctx context.Context, user string, input Object) (any, error) {
+func (s *Store) shareSelected(ctx context.Context, user string, input Object, version string, edit memoryEditTime) (any, error) {
 	if flag(field(input["resource"], "deleted")) {
 		return nil, bad("Select a snapshot to share, not a deletion")
 	}
 	var pending bool
 	_, err := s.read(ctx, func(q *Queries) any {
-		pending = q.One("select 1 from orka.review_requests where project_id=$1 and id=$2", input["projectId"], input["id"]) != nil
+		pending = q.One("select 1 from orka.review_requests where project_id=$1 and id=$2 and payload->>'decisionKind' is distinct from $3", input["projectId"], input["id"], memoryConflict) != nil
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	if !pending {
-		receipt, err := s.transaction(ctx, func(q *Queries) any { return s.change(q, user, input, ChangeOptions{}) })
+		receipt, err := s.transaction(ctx, func(q *Queries) any {
+			return s.change(q, user, input, ChangeOptions{memoryEdit: edit})
+		})
 		if err == nil {
+			if heldMemoryReceipt(receipt) && version == "2" {
+				return Object{"status": "held", "receipt": receipt}, nil
+			}
+			receipt = compatibleMemoryReceipt(object(receipt), version)
 			status := "published"
-			if flag(field(receipt, "conflict")) {
+			if field(field(receipt, "memoryDecision"), "status") == "rejected" {
+				if version != "1" && version != "2" {
+					// Older clients can acknowledge a reviewed request, but cannot decode a rejected share receipt.
+					request := Object{"id": input["id"], "projectId": input["projectId"], "resourceId": field(input["resource"], "resourceId"), "type": "change", "decisionKind": memoryConflict, "status": "rejected"}
+					return Object{"status": "approval_required", "request": request, "receipt": receipt}, nil
+				}
+				status = "rejected"
+			} else if flag(field(receipt, "conflict")) {
 				status = "conflict"
 			}
 			return Object{"status": status, "receipt": receipt}, nil
@@ -751,6 +813,13 @@ func (s *Store) shareSelected(ctx context.Context, user string, input Object) (a
 	request, err := s.transaction(ctx, func(q *Queries) any {
 		return s.governance(q, user, "submit", Object{"projectId": input["projectId"], "change": input})
 	})
+	if err == nil && flag(field(request, "retained")) && version == "2" {
+		receipt, err := s.transaction(ctx, func(q *Queries) any { return s.change(q, user, input, ChangeOptions{Preview: true}) })
+		if err != nil {
+			return nil, err
+		}
+		return Object{"status": "held", "receipt": receipt}, nil
+	}
 	return Object{"status": "approval_required", "request": request}, err
 }
 func isMCPPath(path string) bool {

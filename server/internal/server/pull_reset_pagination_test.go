@@ -105,6 +105,7 @@ func TestGovernedResetPullPaginatesResources(t *testing.T) {
 		}
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		req.Header.Set("Authorization", "Bearer test-token")
+		req.Header.Set("X-Orka-Governance", "1")
 		res := httptest.NewRecorder()
 		api.ServeHTTP(res, req)
 		return res
