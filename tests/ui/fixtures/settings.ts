@@ -121,6 +121,7 @@ export async function settingsFixture(
     restoreError?: string;
     failDeletionCapabilities?: boolean;
     policyFailure?: "drop" | "offline" | "conflict";
+    withoutStructuredClone?: boolean;
     legacy?: boolean;
     long?: boolean;
     codexTrust?: {
@@ -132,6 +133,12 @@ export async function settingsFixture(
   } = {},
 ) {
   await page.addInitScript((options) => {
+    // Keep the simulated bridge's copy operation available on older renderers.
+    const clone = globalThis.structuredClone;
+    if (options.withoutStructuredClone) {
+      Reflect.deleteProperty(globalThis, "structuredClone");
+    }
+
     const policies = {
       admin: {
         memory: "write",
@@ -299,10 +306,10 @@ export async function settingsFixture(
       role: user,
       governed: true,
       policyRevision: 1,
-      rolePolicies: options.legacy ? null : structuredClone(policies),
+      rolePolicies: options.legacy ? null : clone(policies),
       members,
       ...(options.pendingInvites
-        ? { pendingInvites: structuredClone(options.pendingInvites) }
+        ? { pendingInvites: clone(options.pendingInvites) }
         : {}),
       policy: {
         instructions: { mode: "suggest", create: "suggest", canShare: false },
@@ -355,7 +362,7 @@ export async function settingsFixture(
       pluginUpdateCheckError: options.pluginUpdates?.checkError ?? false,
       pluginUpdateResults: options.pluginUpdates?.results ?? [],
       handoffs: Array.isArray(options.handoffs)
-        ? structuredClone(options.handoffs)
+        ? clone(options.handoffs)
         : options.handoffs === "empty"
           ? []
           : [
@@ -422,7 +429,7 @@ export async function settingsFixture(
               failedSnapshot = true;
               throw new Error("Workspace refresh unavailable");
             }
-            return structuredClone({
+            return clone({
               ...state,
               inactive: [...archivedProjects, ...deletedProjects],
               managedProjects: [
@@ -435,7 +442,7 @@ export async function settingsFixture(
           }
           if (command === "sync_progress")
             return { user: state.user, progress: null };
-          calls.push({ command, args: structuredClone(args) });
+          calls.push({ command, args: clone(args) });
           if (command === "profile_events") {
             const callback = controls.pluginCallback;
             controls.pluginCallback = "";
@@ -586,17 +593,17 @@ export async function settingsFixture(
               controls.pluginUpdateCheckError = false;
               throw "Plugin status unavailable";
             }
-            return structuredClone(controls.pluginUpdateStatus);
+            return clone(controls.pluginUpdateStatus);
           }
           if (command === "update_orka_plugins") {
             await wait(options.pluginUpdates?.updateDelay ?? 0);
             controls.pluginUpdateStatus =
               controls.pluginUpdateResults.shift() ??
               controls.pluginUpdateStatus;
-            return structuredClone(controls.pluginUpdateStatus);
+            return clone(controls.pluginUpdateStatus);
           }
           if (command === "update_status") {
-            const update = structuredClone(controls.update);
+            const update = clone(controls.update);
             const error = controls.updateError;
             await wait(controls.updateDelay);
             if (error) throw error;
@@ -623,7 +630,7 @@ export async function settingsFixture(
               return { supported: false, handoffs: [] };
             return {
               supported: true,
-              handoffs: structuredClone(controls.handoffs),
+              handoffs: clone(controls.handoffs),
             };
           }
           if (command === "revoke_handoff") {
@@ -682,7 +689,7 @@ export async function settingsFixture(
             await wait(controls.delay);
             if (options.devices === "unavailable" || controls.failRefresh)
               throw new Error("Service unavailable");
-            return structuredClone(
+            return clone(
               options.noCachedDevices
                 ? (options.deviceRows ?? [])
                 : state.devices,
@@ -711,11 +718,11 @@ export async function settingsFixture(
           }
           if (command === "governance_command") {
             if (args.action === "catalog") {
-              const result = structuredClone(catalog);
+              const result = clone(catalog);
               if (args.input.projectId === "two") {
                 result.owner = false;
                 result.role = "member";
-                result.rolePolicies = structuredClone(policies);
+                result.rolePolicies = clone(policies);
                 result.rolePolicies.member.memory = "none";
               }
               await wait(controls.delay);
@@ -724,7 +731,7 @@ export async function settingsFixture(
             }
             if (args.action === "role-policy")
               return {
-                policies: structuredClone(catalog.rolePolicies),
+                policies: clone(catalog.rolePolicies),
                 policyRevision: catalog.policyRevision,
               };
             if (args.action === "policy-operation")
@@ -752,7 +759,7 @@ export async function settingsFixture(
                 throw new Error("403: Only the Owner can change role policies");
               const result = {
                 operationId: args.input.operationId,
-                policies: structuredClone(args.input.policies),
+                policies: clone(args.input.policies),
                 policyRevision: catalog.policyRevision + 1,
               };
               if (!operations.has(args.input.operationId)) {
@@ -842,7 +849,7 @@ export async function settingsFixture(
               };
             }
             if (args.action === "list")
-              return { supported: true, projects: structuredClone(projects) };
+              return { supported: true, projects: clone(projects) };
             if (args.action === "show") {
               const index = disabledProjects.findIndex(
                 (item) => item.id === args.input.projectId,

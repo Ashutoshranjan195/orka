@@ -1,3 +1,4 @@
+import { createRequestId } from "../../lib/request-id.js";
 import {
   forwardRef,
   useEffect,
@@ -732,7 +733,7 @@ export const SettingsModal = forwardRef<
                         setNameDraft({
                           ...nameDraft,
                           value,
-                          requestId: crypto.randomUUID(),
+                          requestId: createRequestId(),
                           revision:
                             nameDraft?.revision ??
                             project.lifecycleRevision ??
@@ -770,7 +771,7 @@ export const SettingsModal = forwardRef<
                                   setNameDraft({
                                     value: nameDraft.value,
                                     revision: nameDraft.review!.revision,
-                                    requestId: crypto.randomUUID(),
+                                    requestId: createRequestId(),
                                   });
                                   setError("");
                                 }}
